@@ -341,6 +341,59 @@ def assess_report_staleness(report_dt, today=TODAY):
     return "正常", days_since, f"{days_since}天前更新"
 
 
+def assess_record_quality(rec: dict) -> tuple:
+    code_valid = rec.get("编码是否有效") == "是"
+    spec_match = rec.get("规格匹配") == "是"
+    expiry_ok = rec.get("效期等级") == "正常"
+    stock_ok = rec.get("库存状态") == "正常"
+    stock_positive = rec.get("库存数量", 0) > 0
+
+    expiry_level = rec.get("效期等级", "未知")
+
+    if not code_valid or not stock_ok or expiry_level == "已过期":
+        grade = "D"
+        reasons = []
+        if not code_valid:
+            reasons.append("编码无效")
+        if not stock_ok:
+            reasons.append("库存异常")
+        if expiry_level == "已过期":
+            reasons.append("效期已过")
+        return grade, "较差", reasons
+
+    if expiry_level == "严重":
+        grade = "C"
+        reasons = ["效期严重不足"]
+        if not spec_match:
+            reasons.append("规格不匹配")
+        return grade, "一般", reasons
+
+    if not spec_match or expiry_level == "警告":
+        grade = "C"
+        reasons = []
+        if not spec_match:
+            reasons.append("规格不匹配")
+        if expiry_level == "警告":
+            reasons.append("效期不足")
+        return grade, "一般", reasons
+
+    if code_valid and spec_match and expiry_ok and stock_ok and stock_positive:
+        grade = "A"
+        return grade, "优质", ["全部正常"]
+
+    if code_valid and spec_match and expiry_ok and stock_ok and not stock_positive:
+        grade = "B"
+        return grade, "良好", ["库存为零"]
+
+    grade = "B"
+    return grade, "良好", ["基本正常"]
+
+
+def record_grade_score(grade: str) -> int:
+    score_map = {"A": 4, "B": 3, "C": 2, "D": 1}
+    return score_map.get(grade, 0)
+
+
 def normalize_records(raw_records: list, ref_data: dict, logger: ProcessLogger) -> list:
     drug_catalog = ref_data["drug_catalog"]
     normalized = []
@@ -442,6 +495,11 @@ def normalize_records(raw_records: list, ref_data: dict, logger: ProcessLogger) 
             "源文件": src,
             "源行号": row,
         }
+
+        q_grade, q_level, q_reasons = assess_record_quality(norm)
+        norm["质量等级"] = q_grade
+        norm["质量描述"] = q_level
+        norm["质量问题"] = "|".join(q_reasons)
         normalized.append(norm)
 
     logger.log("INFO", "标准化", f"完成 {len(normalized)} 条记录标准化")
@@ -449,7 +507,7 @@ def normalize_records(raw_records: list, ref_data: dict, logger: ProcessLogger) 
 
 
 def merge_duplicate_reports(normalized_records: list, logger: ProcessLogger) -> list:
-    logger.log("INFO", "合并", "开始合并同药店重复上报记录")
+    logger.log("INFO", "合并", "开始合并同药店重复上报记录（综合质量评估）")
 
     grouped = defaultdict(list)
     for rec in normalized_records:
@@ -464,44 +522,69 @@ def merge_duplicate_reports(normalized_records: list, logger: ProcessLogger) -> 
 
         records_sorted = sorted(
             records,
-            key=lambda r: parse_date(r["上报时间"]) or datetime.min,
+            key=lambda r: (parse_date(r["上报时间"]) or datetime.min),
             reverse=True
         )
 
         latest = records_sorted[0]
         older = records_sorted[1:]
 
-        has_anomaly = latest["库存状态"] != "正常"
-        if has_anomaly and older:
-            for old in older:
-                if old["库存状态"] == "正常":
-                    qty_change = abs(latest["库存数量"] - old["库存数量"]) / max(old["库存数量"], 1)
-                    if latest["库存状态"] != "正常":
-                        action = "保留旧值(新值异常)"
-                        reason = f"新上报库存异常({latest['库存状态']})"
-                        latest = old.copy()
-                        latest["预警等级"] = "WARN"
-                        if "合并回退" not in str(latest.get("预警信息", "")):
-                            latest["预警信息"] = (latest.get("预警信息", "") + "; " if latest.get("预警信息") else "") + reason
-                            latest["预警类型"] = (latest.get("预警类型", "") + "|" if latest.get("预警类型") else "") + "合并回退"
-                        logger.log_merge(pharmacy_id, drug_code,
-                                        f"{old['库存数量']}(旧)",
-                                        f"{latest['上报库存']}(新异常)",
-                                        reason, action)
-                        break
+        latest_grade = latest.get("质量等级", "D")
+        latest_score = record_grade_score(latest_grade)
 
+        best_old = None
+        best_old_score = 0
         for old in older:
-            if latest["库存状态"] == "正常" and old["库存状态"] == "正常":
-                if latest["库存数量"] != old["库存数量"]:
-                    logger.log_merge(pharmacy_id, drug_code,
-                                    f"{old['库存数量']}({old['上报时间'][:10]})",
-                                    f"{latest['库存数量']}({latest['上报时间'][:10]})",
-                                    "同药品多次上报", "采用最新上报值")
-                else:
-                    logger.log_merge(pharmacy_id, drug_code,
-                                    f"{old['库存数量']}",
-                                    f"{latest['库存数量']}",
-                                    "重复上报数值一致", "无需变更")
+            old_grade = old.get("质量等级", "D")
+            old_score = record_grade_score(old_grade)
+            if old_score > best_old_score:
+                best_old_score = old_score
+                best_old = old
+
+        fallback_reasons = []
+        if best_old and best_old_score > latest_score:
+            quality_drop = True
+            if latest["编码是否有效"] == "否" and best_old["编码是否有效"] == "是":
+                fallback_reasons.append("新编码无效")
+            if latest["规格匹配"] == "否" and best_old["规格匹配"] == "是":
+                fallback_reasons.append("新规格不匹配")
+            if latest["效期等级"] in ("已过期", "严重") and best_old["效期等级"] not in ("已过期", "严重"):
+                fallback_reasons.append(f"新效期{latest['效期等级']}")
+            if latest["库存状态"] != "正常" and best_old["库存状态"] == "正常":
+                fallback_reasons.append(f"新库存{latest['库存状态']}")
+
+            if not fallback_reasons:
+                fallback_reasons.append(f"新记录质量下降({latest_grade}→{best_old['质量等级']})")
+
+            action = "质量回退(保留优质旧记录)"
+            reason = "、".join(fallback_reasons)
+            latest = best_old.copy()
+            latest["预警等级"] = "WARN" if latest["预警等级"] == "INFO" else latest["预警等级"]
+            if "质量回退" not in str(latest.get("预警类型", "")):
+                latest["预警信息"] = (latest.get("预警信息", "") + "; " if latest.get("预警信息") else "") + f"新上报质量下降，回退至历史优质记录({reason})"
+                latest["预警类型"] = (latest.get("预警类型", "") + "|" if latest.get("预警类型") else "") + "质量回退"
+            logger.log_merge(pharmacy_id, drug_code,
+                            f"{best_old['库存数量']}(旧,{best_old['上报时间'][:10]})",
+                            f"{records_sorted[0]['库存数量']}(新,{records_sorted[0]['上报时间'][:10]})",
+                            f"新上报质量下降({reason})", action)
+        else:
+            for old in older:
+                if latest["库存状态"] == "正常" and old["库存状态"] == "正常":
+                    if latest["库存数量"] != old["库存数量"]:
+                        logger.log_merge(pharmacy_id, drug_code,
+                                        f"{old['库存数量']}({old['上报时间'][:10]})",
+                                        f"{latest['库存数量']}({latest['上报时间'][:10]})",
+                                        "同药品多次上报", "采用最新上报值")
+                    else:
+                        logger.log_merge(pharmacy_id, drug_code,
+                                        f"{old['库存数量']}",
+                                        f"{latest['库存数量']}",
+                                        "重复上报数值一致", "无需变更")
+
+        q_grade, q_level, q_reasons = assess_record_quality(latest)
+        latest["质量等级"] = q_grade
+        latest["质量描述"] = q_level
+        latest["质量问题"] = "|".join(q_reasons)
 
         merged.append(latest)
 
@@ -617,10 +700,8 @@ def generate_patient_list(merged_records: list, ref_data: dict, output_dir: Path
 
     eligible = []
     for rec in merged_records:
-        if rec["库存数量"] > 0 and rec["库存状态"] == "正常":
-            if rec["效期等级"] in ("正常",) and rec["编码是否有效"] == "是":
-                if rec["规格匹配"] == "是":
-                    eligible.append(rec)
+        if rec.get("质量等级") == "A":
+            eligible.append(rec)
 
     eligible_sorted = sorted(
         eligible,
@@ -702,6 +783,8 @@ def generate_confirmation_list(merged_records: list, output_dir: Path):
                 suggestions.append("核对药品批准文号，使用正确编码")
             if "合并回退" in warn_types:
                 suggestions.append("确认最新库存是否正确，异常数据未采用")
+            if "质量回退" in warn_types:
+                suggestions.append("新上报数据质量下降，已回退至历史优质记录，请核实最新数据的规格、效期、编码是否正确")
 
             contact_items = []
             if "库存异常" in warn_types or r["库存状态"] != "正常":
@@ -714,6 +797,8 @@ def generate_confirmation_list(merged_records: list, output_dir: Path):
                 contact_items.append("催促上报")
             if "库存为零" in warn_types:
                 contact_items.append("库存为零确认")
+            if "质量回退" in warn_types:
+                contact_items.append("数据质量回退确认")
 
             writer.writerow([
                 priority, urgency,
@@ -743,14 +828,15 @@ def generate_summary_report(output_dir: Path, merged_count: int, raw_count: int,
                 warn_stats[wt] += 1
 
     patient_count = sum(
-        1 for rec in _all_merged_records
-        if rec["库存数量"] > 0 and rec["库存状态"] == "正常"
-        and rec["效期等级"] == "正常" and rec["编码是否有效"] == "是"
-        and rec["规格匹配"] == "是"
+        1 for rec in _all_merged_records if rec.get("质量等级") == "A"
     )
     confirm_count = sum(
         1 for rec in _all_merged_records if rec["预警等级"] in ("ERROR", "WARN")
     )
+
+    quality_stats = defaultdict(int)
+    for rec in _all_merged_records:
+        quality_stats[rec.get("质量等级", "D")] += 1
 
     with open(output_file, "w", encoding="utf-8") as f:
         f.write(f"{'='*60}\n")
@@ -764,7 +850,21 @@ def generate_summary_report(output_dir: Path, merged_count: int, raw_count: int,
         f.write(f"  - 合并后记录数: {merged_count} 条\n")
         f.write(f"  - 涉及药店数: {pharmacy_count} 家\n\n")
 
-        f.write(f"【记录分级统计】\n")
+        f.write(f"【记录质量分级】\n")
+        quality_desc = {
+            "A": "A级(优质) - 可直接进入患者可购清单",
+            "B": "B级(良好) - 基本正常，库存为零或轻微问题",
+            "C": "C级(一般) - 规格/效期存在问题需关注",
+            "D": "D级(较差) - 严重问题，不可用于患者购药",
+        }
+        for grade in ["A", "B", "C", "D"]:
+            cnt = quality_stats.get(grade, 0)
+            bar = "█" * (cnt * 50 // max(merged_count, 1))
+            f.write(f"  {quality_desc.get(grade, grade)}\n")
+            f.write(f"    {cnt:4d} 条 {bar}\n")
+        f.write("\n")
+
+        f.write(f"【预警等级统计】\n")
         for level in ["ERROR", "WARN", "INFO"]:
             cnt = level_stats.get(level, 0)
             bar = "█" * (cnt * 50 // max(merged_count, 1))
@@ -780,7 +880,7 @@ def generate_summary_report(output_dir: Path, merged_count: int, raw_count: int,
         f.write(f"  1. 药店对账结果: 对 {pharmacy_count} 家药店评级\n")
         f.write(f"     含各店对账明细文件\n")
         f.write(f"  2. 患者可购清单: {patient_count} 条可靠库存\n")
-        f.write(f"     (库存>0、效期正常、规格匹配、编码有效)\n")
+        f.write(f"     (A级质量：编码有效、规格匹配、效期正常、库存正常且>0)\n")
         f.write(f"  3. 需电话确认: {confirm_count} 条需人工核实\n")
         f.write(f"     (含处理建议和优先级)\n")
         f.write(f"  4. 处理日志: 完整操作记录\n\n")
