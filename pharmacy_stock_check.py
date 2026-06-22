@@ -25,10 +25,12 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 REF_DIR = DATA_DIR / "reference"
 REPORT_DIR = DATA_DIR / "pharmacy_reports"
+CORRECTION_DIR = DATA_DIR / "correction_reports"
 OUTPUT_DIR = BASE_DIR / "output"
 LOG_DIR = BASE_DIR / "logs"
 
 TODAY = datetime(2026, 6, 21)
+CORRECTION_TODAY = datetime(2026, 6, 22)
 
 WARNING_CONFIG = {
     "效期严重不足": 15,
@@ -102,6 +104,25 @@ class ProcessLogger:
     def log_warning(self, pharmacy_id: str, drug_code: str, level: str,
                     warning_type: str, message: str):
         self.log(level, "预警", message, {
+            "药店": pharmacy_id,
+            "药品": drug_code,
+            "预警类型": warning_type,
+        })
+
+    def log_correction(self, pharmacy_id: str, drug_code: str, field: str,
+                       old_value: str, new_value: str, operator: str):
+        self.log("INFO", "整改", f"{field}: {old_value} → {new_value}", {
+            "药店": pharmacy_id,
+            "药品": drug_code,
+            "修改字段": field,
+            "原值": old_value,
+            "新值": new_value,
+            "操作人": operator,
+        })
+
+    def log_warning_resolved(self, pharmacy_id: str, drug_code: str,
+                             warning_type: str, message: str):
+        self.log("INFO", "预警解除", f"{warning_type}: {message}", {
             "药店": pharmacy_id,
             "药品": drug_code,
             "预警类型": warning_type,
@@ -895,6 +916,595 @@ def generate_summary_report(output_dir: Path, merged_count: int, raw_count: int,
 _all_merged_records = []
 
 
+def load_correction_reports(logger: ProcessLogger) -> list:
+    logger.log("INFO", "整改回传", "开始加载药店整改回传文件")
+    CORRECTION_DIR.mkdir(parents=True, exist_ok=True)
+
+    corrections = []
+    correction_files = sorted(
+        [p for p in CORRECTION_DIR.iterdir() if p.suffix.lower() == ".csv"]
+    )
+
+    logger.log("INFO", "整改回传", f"发现 {len(correction_files)} 个整改回传文件")
+
+    for fp in correction_files:
+        logger.log("INFO", "整改回传", f"读取整改文件: {fp.name}")
+        try:
+            with open(fp, "r", encoding="utf-8-sig") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    correction = {
+                        "药店编码": row.get("药店编码", "").strip(),
+                        "药店名称": row.get("药店名称", "").strip(),
+                        "药品编码": clean_drug_code(row.get("药品编码", "")),
+                        "药品名称": row.get("药品名称", "").strip(),
+                        "确认真实库存": row.get("确认真实库存", "").strip() == "是",
+                        "修正后库存": row.get("修正后库存", "").strip(),
+                        "修正规格": row.get("修正规格", "").strip() == "是",
+                        "修正后规格": row.get("修正后规格", "").strip(),
+                        "更新效期": row.get("更新效期", "").strip() == "是",
+                        "修正后效期": row.get("修正后效期", "").strip(),
+                        "是否停售": row.get("是否停售", "").strip() == "是",
+                        "停售原因": row.get("停售原因", "").strip(),
+                        "整改时间": row.get("整改时间", "").strip(),
+                        "确认人": row.get("确认人", "").strip(),
+                        "_source_file": fp.name,
+                    }
+                    corrections.append(correction)
+            logger.log("INFO", "整改回传", f"文件 {fp.name} 读取完成")
+        except Exception as e:
+            logger.log("ERROR", "整改回传", f"文件读取失败: {str(e)}", {"文件": fp.name})
+
+    logger.log("INFO", "整改回传", f"共加载 {len(corrections)} 条整改记录")
+    return corrections
+
+
+def apply_corrections(merged_records: list, corrections: list,
+                      ref_data: dict, logger: ProcessLogger) -> tuple:
+    logger.log("INFO", "整改回传", "开始应用整改回传数据")
+
+    drug_catalog = ref_data["drug_catalog"]
+    record_map = {(r["药店编码"], r["药品编码"]): r for r in merged_records}
+
+    resolved_warnings = []
+    correction_stats = defaultdict(int)
+
+    for corr in corrections:
+        key = (corr["药店编码"], corr["药品编码"])
+        rec = record_map.get(key)
+
+        if not rec:
+            logger.log("WARN", "整改回传", f"未找到对应记录: 药店{corr['药店编码']} 药品{corr['药品编码']}")
+            continue
+
+        original_warnings = rec.get("预警类型", "").split("|") if rec.get("预警类型") else []
+        original_grade = rec.get("质量等级", "")
+        original_level = rec.get("预警等级", "")
+
+        if corr["确认真实库存"] and corr["修正后库存"]:
+            old_qty = rec.get("库存数量", "")
+            old_status = rec.get("库存状态", "")
+            new_qty, new_status = parse_quantity(corr["修正后库存"])
+            if new_status == "正常":
+                rec["库存数量"] = new_qty
+                rec["上报库存"] = corr["修正后库存"]
+                rec["库存状态"] = new_status
+                logger.log_correction(corr["药店编码"], corr["药品编码"],
+                                      "库存数量", f"{old_qty}({old_status})",
+                                      f"{new_qty}({new_status})", corr["确认人"])
+                correction_stats["库存修正"] += 1
+            else:
+                logger.log("WARN", "整改回传", f"库存修正数据异常: {corr['修正后库存']}",
+                           {"药店": corr["药店编码"], "药品": corr["药品编码"]})
+
+        if corr["修正规格"] and corr["修正后规格"]:
+            old_spec = rec.get("上报规格", "")
+            rec["上报规格"] = corr["修正后规格"]
+            drug_info = drug_catalog.get(rec["药品编码"], {})
+            standard_spec = drug_info.get("规格", "")
+            spec_ok, spec_msg = specs_match(corr["修正后规格"], standard_spec)
+            rec["规格匹配"] = "是" if spec_ok else "否"
+            rec["规格匹配说明"] = spec_msg
+            logger.log_correction(corr["药店编码"], corr["药品编码"],
+                                  "规格", old_spec, corr["修正后规格"], corr["确认人"])
+            correction_stats["规格修正"] += 1
+
+        if corr["更新效期"] and corr["修正后效期"]:
+            old_expiry = rec.get("效期日期", "")
+            old_level = rec.get("效期等级", "")
+            new_expiry_dt = parse_date(corr["修正后效期"])
+            if new_expiry_dt:
+                rec["效期日期"] = new_expiry_dt.strftime("%Y-%m-%d")
+                rec["效期"] = corr["修正后效期"]
+                new_level, days_left, expiry_msg = assess_expiry_risk(new_expiry_dt, CORRECTION_TODAY)
+                rec["效期等级"] = new_level
+                rec["效期剩余天数"] = days_left
+                rec["效期说明"] = expiry_msg
+                logger.log_correction(corr["药店编码"], corr["药品编码"],
+                                      "效期", f"{old_expiry}({old_level})",
+                                      f"{corr['修正后效期']}({new_level})", corr["确认人"])
+                correction_stats["效期修正"] += 1
+            else:
+                logger.log("WARN", "整改回传", f"效期格式异常: {corr['修正后效期']}",
+                           {"药店": corr["药店编码"], "药品": corr["药品编码"]})
+
+        if corr["是否停售"]:
+            if corr["停售原因"]:
+                old_warn = rec.get("预警信息", "")
+                new_info = f"停售说明: {corr['停售原因']}"
+                if old_warn:
+                    rec["预警信息"] = old_warn + "; " + new_info
+                else:
+                    rec["预警信息"] = new_info
+                rec["预警类型"] = (rec.get("预警类型", "") + "|" if rec.get("预警类型") else "") + "停售"
+                logger.log_correction(corr["药店编码"], corr["药品编码"],
+                                      "停售状态", "在售", f"停售({corr['停售原因']})",
+                                      corr["确认人"])
+                correction_stats["停售登记"] += 1
+            rec["库存数量"] = 0
+            rec["上报库存"] = "0"
+            rec["库存状态"] = "正常"
+
+        if corr["整改时间"]:
+            rec["上报时间"] = corr["整改时间"]
+            corr_dt = parse_date(corr["整改时间"])
+            if corr_dt:
+                stale_level, days_stale, stale_msg = assess_report_staleness(corr_dt, CORRECTION_TODAY)
+                rec["上报时效"] = stale_level
+                rec["上报距今天数"] = days_stale
+                rec["上报说明"] = stale_msg
+                rec["上报人"] = corr["确认人"]
+
+        new_warnings = []
+
+        code_exist = rec["药品编码"] in drug_catalog
+        if not code_exist:
+            new_warnings.append(("ERROR", "编码无效", f"药品编码未在标准目录中"))
+
+        if rec["库存状态"] != "正常":
+            new_warnings.append(("ERROR", "库存异常", f"库存{rec['库存状态']}"))
+        elif rec["库存数量"] == 0 and not corr["是否停售"]:
+            new_warnings.append(("WARN", "库存为零", "库存数量为0"))
+
+        if rec["规格匹配"] == "否" and code_exist:
+            new_warnings.append(("WARN", "规格不匹配", rec["规格匹配说明"]))
+
+        if rec["效期等级"] == "已过期":
+            new_warnings.append(("ERROR", "效期已过", rec["效期说明"]))
+        elif rec["效期等级"] == "严重":
+            new_warnings.append(("ERROR", "效期严重不足", rec["效期说明"]))
+        elif rec["效期等级"] == "警告":
+            new_warnings.append(("WARN", "效期不足", rec["效期说明"]))
+
+        if rec["上报时效"] == "超期":
+            new_warnings.append(("WARN", "上报超期", rec["上报说明"]))
+
+        new_warning_types = [w[1] for w in new_warnings]
+        resolved = [w for w in original_warnings if w not in new_warning_types and w]
+
+        for wtype in resolved:
+            logger.log_warning_resolved(corr["药店编码"], corr["药品编码"],
+                                        wtype, "整改后预警已解除")
+            resolved_warnings.append({
+                "药店编码": corr["药店编码"],
+                "药店名称": corr["药店名称"] or rec["药店名称"],
+                "药品编码": corr["药品编码"],
+                "药品名称": rec["标准药品名称"] or rec["药品名称"],
+                "预警类型": wtype,
+                "整改人": corr["确认人"],
+                "整改时间": corr["整改时间"],
+            })
+            correction_stats["预警解除"] += 1
+
+        highest_level = "INFO"
+        if any(w[0] == "ERROR" for w in new_warnings):
+            highest_level = "ERROR"
+        elif any(w[0] == "WARN" for w in new_warnings):
+            highest_level = "WARN"
+
+        rec["预警等级"] = highest_level
+        rec["预警类型"] = "|".join(new_warning_types)
+        rec["预警信息"] = "; ".join(w[2] for w in new_warnings)
+        if corr["是否停售"] and corr["停售原因"]:
+            if rec["预警信息"]:
+                rec["预警信息"] += f"; 停售说明: {corr['停售原因']}"
+            else:
+                rec["预警信息"] = f"停售说明: {corr['停售原因']}"
+
+        q_grade, q_level, q_reasons = assess_record_quality(rec)
+        rec["质量等级"] = q_grade
+        rec["质量描述"] = q_level
+        rec["质量问题"] = "|".join(q_reasons)
+
+        if q_grade != original_grade:
+            logger.log("INFO", "整改", f"质量等级变化: {original_grade} → {q_grade}", {
+                "药店": corr["药店编码"],
+                "药品": corr["药品编码"],
+            })
+
+    logger.log("INFO", "整改回传", f"整改应用完成: {dict(correction_stats)}")
+    return merged_records, resolved_warnings, correction_stats
+
+
+def generate_secondary_patient_list(merged_records: list, ref_data: dict,
+                                     output_dir: Path) -> Path:
+    dual_channel = ref_data["dual_channel"]
+    drug_catalog = ref_data["drug_catalog"]
+
+    eligible = []
+    for rec in merged_records:
+        if rec.get("质量等级") == "A":
+            eligible.append(rec)
+
+    eligible_sorted = sorted(
+        eligible,
+        key=lambda r: (
+            0 if r["药品编码"] in dual_channel else 1,
+            r["药店编码"],
+            r["药品编码"],
+        )
+    )
+
+    output_file = output_dir / f"患者可购清单_二次对账_{CORRECTION_TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "序号", "医保双通道", "药店编码", "药店名称", "药品编码",
+            "药品名称", "规格", "剂型", "生产厂家", "可售数量",
+            "效期至", "剩余天数", "参考单价(元)", "上报时间", "数据新鲜度", "整改标记"
+        ])
+
+        for idx, r in enumerate(eligible_sorted, 1):
+            info = drug_catalog.get(r["药品编码"], {})
+            is_corrected = "是" if r.get("上报时间") and parse_date(r["上报时间"]) and parse_date(r["上报时间"]) >= CORRECTION_TODAY.replace(hour=0, minute=0, second=0) else "否"
+            writer.writerow([
+                idx, "是" if r["药品编码"] in dual_channel else "否",
+                r["药店编码"], r["药店名称"], r["药品编码"],
+                r["标准药品名称"] or r["药品名称"], r["标准规格"] or r["上报规格"],
+                info.get("剂型", ""), info.get("生产厂家", ""),
+                r["库存数量"], r["效期日期"], r["效期剩余天数"],
+                info.get("参考单价", ""), r["上报时间"], r["上报说明"],
+                is_corrected,
+            ])
+
+    return output_file
+
+
+def generate_secondary_pharmacy_rating(merged_records: list, ref_data: dict,
+                                        output_dir: Path) -> Path:
+    pharmacy_stats = defaultdict(lambda: {
+        "总记录数": 0, "正常库存": 0, "库存为零": 0,
+        "规格不匹配": 0, "效期异常": 0, "上报超期": 0,
+        "编码无效": 0, "库存异常": 0, "严重错误": 0,
+        "双通道药品数": 0, "整改条数": 0, "解除预警数": 0,
+    })
+
+    dual_channel = ref_data["dual_channel"]
+
+    for rec in merged_records:
+        pid = rec["药店编码"] or rec["药店名称"]
+        pharmacy_stats[pid]["药店名称"] = rec["药店名称"]
+        pharmacy_stats[pid]["总记录数"] += 1
+
+        is_corrected = rec.get("上报时间") and parse_date(rec["上报时间"]) and parse_date(rec["上报时间"]) >= CORRECTION_TODAY.replace(hour=0, minute=0, second=0)
+        if is_corrected:
+            pharmacy_stats[pid]["整改条数"] += 1
+
+        warn_types = rec.get("预警类型", "").split("|") if rec.get("预警类型") else []
+        if "库存为零" in warn_types:
+            pharmacy_stats[pid]["库存为零"] += 1
+        if "规格不匹配" in warn_types:
+            pharmacy_stats[pid]["规格不匹配"] += 1
+        if rec["效期等级"] in ("已过期", "严重", "警告"):
+            pharmacy_stats[pid]["效期异常"] += 1
+        if "上报超期" in warn_types:
+            pharmacy_stats[pid]["上报超期"] += 1
+        if rec["编码是否有效"] == "否":
+            pharmacy_stats[pid]["编码无效"] += 1
+        if rec["库存状态"] != "正常":
+            pharmacy_stats[pid]["库存异常"] += 1
+        if rec["库存数量"] > 0 and rec["库存状态"] == "正常":
+            pharmacy_stats[pid]["正常库存"] += 1
+        if rec["预警等级"] == "ERROR":
+            pharmacy_stats[pid]["严重错误"] += 1
+        if rec["药品编码"] in dual_channel:
+            pharmacy_stats[pid]["双通道药品数"] += 1
+
+    output_file = output_dir / f"药店对账结果_二次对账_{CORRECTION_TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "药店编码", "药店名称", "总记录数", "正常库存数", "库存为零数",
+            "规格不匹配数", "效期异常数", "上报超期数", "编码无效数",
+            "库存异常数", "严重错误数", "双通道药品数", "整改条数",
+            "综合评级", "评级变化", "备注"
+        ])
+
+        original_grades = {}
+        original_file = output_dir / f"药店对账结果_{TODAY.strftime('%Y%m%d')}.csv"
+        if original_file.exists():
+            with open(original_file, "r", encoding="utf-8-sig") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    original_grades[row["药店编码"]] = row["综合评级"]
+
+        for pid in sorted(pharmacy_stats.keys()):
+            s = pharmacy_stats[pid]
+            issues = s["严重错误"] * 3 + s["库存异常"] * 2 + s["规格不匹配"] + s["效期异常"]
+            if issues == 0 and s["上报超期"] == 0:
+                grade = "A(优秀)"
+            elif issues <= 3 and s["上报超期"] <= 1:
+                grade = "B(良好)"
+            elif issues <= 6:
+                grade = "C(一般)"
+            else:
+                grade = "D(较差)"
+
+            original_grade = original_grades.get(pid, "-")
+            if grade == original_grade:
+                change = "持平"
+            elif grade < original_grade:
+                change = "↑提升"
+            else:
+                change = "↓下降"
+
+            remarks = []
+            if s["严重错误"] > 0:
+                remarks.append(f"严重错误{s['严重错误']}项")
+            if s["上报超期"] > 0:
+                remarks.append(f"数据超{s['上报超期']}天未更新")
+            if s["库存异常"] > 0:
+                remarks.append(f"库存数据异常{s['库存异常']}条")
+            if s["整改条数"] > 0:
+                remarks.append(f"已整改{s['整改条数']}条")
+
+            writer.writerow([
+                pid, s.get("药店名称", ""), s["总记录数"], s["正常库存"],
+                s["库存为零"], s["规格不匹配"], s["效期异常"], s["上报超期"],
+                s["编码无效"], s["库存异常"], s["严重错误"], s["双通道药品数"],
+                s["整改条数"], grade, change, "; ".join(remarks),
+            ])
+
+    _write_detail_sheets_secondary(output_dir, merged_records)
+    return output_file
+
+
+def _write_detail_sheets_secondary(output_dir: Path, merged_records: list):
+    for pid in sorted(set(r["药店编码"] for r in merged_records if r["药店编码"])):
+        pharmacy_records = [r for r in merged_records if r["药店编码"] == pid]
+        pname = pharmacy_records[0]["药店名称"] if pharmacy_records else pid
+        filename = f"对账明细_二次对账_{pid}_{pname[:6]}_{CORRECTION_TODAY.strftime('%Y%m%d')}.csv"
+        safe_name = re.sub(r'[\\/:*?"<>|]', '_', filename)
+        filepath = output_dir / safe_name
+
+        with open(filepath, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "药品编码", "药品名称", "上报规格", "标准规格", "规格匹配",
+                "库存数量", "库存状态", "效期", "效期剩余天", "效期等级",
+                "最近入库", "最近出库", "上报时间", "上报时效", "预警等级",
+                "预警类型", "预警信息", "是否整改", "质量等级"
+            ])
+            for r in pharmacy_records:
+                is_corrected = "是" if r.get("上报时间") and parse_date(r["上报时间"]) and parse_date(r["上报时间"]) >= CORRECTION_TODAY.replace(hour=0, minute=0, second=0) else "否"
+                writer.writerow([
+                    r["药品编码"], r["标准药品名称"] or r["药品名称"],
+                    r["上报规格"], r["标准规格"], r["规格匹配"],
+                    r["库存数量"], r["库存状态"], r["效期日期"],
+                    r["效期剩余天数"], r["效期等级"],
+                    r["最近入库"], r["最近出库"], r["上报时间"], r["上报时效"],
+                    r["预警等级"], r["预警类型"], r["预警信息"],
+                    is_corrected, r.get("质量等级", ""),
+                ])
+
+
+def generate_resolved_warnings_list(resolved_warnings: list, output_dir: Path) -> Path:
+    output_file = output_dir / f"预警解除清单_{CORRECTION_TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "序号", "药店编码", "药店名称", "药品编码", "药品名称",
+            "解除预警类型", "整改确认人", "整改时间"
+        ])
+        for idx, w in enumerate(resolved_warnings, 1):
+            writer.writerow([
+                idx, w["药店编码"], w["药店名称"], w["药品编码"],
+                w["药品名称"], w["预警类型"], w["整改人"], w["整改时间"],
+            ])
+    return output_file
+
+
+def generate_secondary_summary(merged_records: list, ref_data: dict,
+                                resolved_warnings: list, correction_stats: dict,
+                                output_dir: Path, logger: ProcessLogger) -> Path:
+    output_file = output_dir / f"二次对账摘要_{CORRECTION_TODAY.strftime('%Y%m%d')}.txt"
+
+    warn_stats = defaultdict(int)
+    level_stats = defaultdict(int)
+    for rec in merged_records:
+        level_stats[rec["预警等级"]] += 1
+        for wt in (rec.get("预警类型", "") or "").split("|"):
+            if wt:
+                warn_stats[wt] += 1
+
+    patient_count = sum(
+        1 for rec in merged_records if rec.get("质量等级") == "A"
+    )
+    confirm_count = sum(
+        1 for rec in merged_records if rec["预警等级"] in ("ERROR", "WARN")
+    )
+
+    quality_stats = defaultdict(int)
+    for rec in merged_records:
+        quality_stats[rec.get("质量等级", "D")] += 1
+
+    resolved_by_type = defaultdict(int)
+    for w in resolved_warnings:
+        resolved_by_type[w["预警类型"]] += 1
+
+    original_warn_stats = defaultdict(int)
+    original_level_stats = defaultdict(int)
+    original_quality_stats = defaultdict(int)
+    original_patient_count = 0
+    original_confirm_count = 0
+
+    original_confirm_file = output_dir / f"需电话确认清单_{TODAY.strftime('%Y%m%d')}.csv"
+    if original_confirm_file.exists():
+        with open(original_confirm_file, "r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            original_confirm_count = sum(1 for _ in reader)
+
+    original_patient_file = output_dir / f"患者可购清单_{TODAY.strftime('%Y%m%d')}.csv"
+    if original_patient_file.exists():
+        with open(original_patient_file, "r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            original_patient_count = sum(1 for _ in reader)
+
+    with open(output_file, "w", encoding="utf-8") as f:
+        f.write(f"{'='*60}\n")
+        f.write(f"定点药店库存核对 - 二次对账摘要报告\n")
+        f.write(f"{'='*60}\n\n")
+        f.write(f"生成日期: {CORRECTION_TODAY.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"首次对账: {TODAY.strftime('%Y-%m-%d')}\n\n")
+
+        f.write(f"【整改概况】\n")
+        f.write(f"  - 整改回传文件数: {len(list(CORRECTION_DIR.glob('*.csv')))} 个\n")
+        f.write(f"  - 库存修正: {correction_stats.get('库存修正', 0)} 条\n")
+        f.write(f"  - 规格修正: {correction_stats.get('规格修正', 0)} 条\n")
+        f.write(f"  - 效期修正: {correction_stats.get('效期修正', 0)} 条\n")
+        f.write(f"  - 停售登记: {correction_stats.get('停售登记', 0)} 条\n")
+        f.write(f"  - 预警解除: {correction_stats.get('预警解除', 0)} 条\n\n")
+
+        f.write(f"【记录质量对比】\n")
+        quality_desc = {
+            "A": "A级(优质)",
+            "B": "B级(良好)",
+            "C": "C级(一般)",
+            "D": "D级(较差)",
+        }
+        f.write(f"  {'等级':<12} {'整改前':>8} {'整改后':>8} {'变化':>8}\n")
+        f.write(f"  {'-'*40}\n")
+        for grade in ["A", "B", "C", "D"]:
+            before = original_quality_stats.get(grade, 0)
+            after = quality_stats.get(grade, 0)
+            diff = after - before
+            diff_str = f"+{diff}" if diff > 0 else str(diff) if diff < 0 else "0"
+            f.write(f"  {quality_desc.get(grade, grade):<12} {before:>8} {after:>8} {diff_str:>8}\n")
+        f.write("\n")
+
+        f.write(f"【核心指标对比】\n")
+        f.write(f"  {'指标':<20} {'整改前':>10} {'整改后':>10} {'变化':>10}\n")
+        f.write(f"  {'-'*52}\n")
+        metrics = [
+            ("患者可购清单数", original_patient_count, patient_count),
+            ("需电话确认数", original_confirm_count, confirm_count),
+        ]
+        for name, before, after in metrics:
+            diff = after - before
+            diff_str = f"+{diff}" if diff > 0 else str(diff) if diff < 0 else "0"
+            f.write(f"  {name:<20} {before:>10} {after:>10} {diff_str:>10}\n")
+        f.write("\n")
+
+        f.write(f"【已解除预警明细】\n")
+        if resolved_warnings:
+            for wtype, cnt in sorted(resolved_by_type.items(), key=lambda x: -x[1]):
+                f.write(f"  ✓ {wtype}: {cnt} 条\n")
+        else:
+            f.write(f"  （无预警解除）\n")
+        f.write("\n")
+
+        f.write(f"【当前预警类型统计】\n")
+        for wtype, cnt in sorted(warn_stats.items(), key=lambda x: -x[1]):
+            f.write(f"  - {wtype}: {cnt} 条\n")
+        f.write("\n")
+
+        f.write(f"【当前预警等级统计】\n")
+        for level in ["ERROR", "WARN", "INFO"]:
+            cnt = level_stats.get(level, 0)
+            bar = "█" * (cnt * 50 // max(len(merged_records), 1))
+            f.write(f"  {level:6s}: {cnt:4d} 条 {bar}\n")
+        f.write("\n")
+
+        f.write(f"【输出文件】\n")
+        f.write(f"  1. 药店对账结果(二次对账)\n")
+        f.write(f"     含各店对账明细(标注整改标记)\n")
+        f.write(f"  2. 患者可购清单(二次对账): {patient_count} 条\n")
+        f.write(f"     (标注整改标记)\n")
+        f.write(f"  3. 预警解除清单: {len(resolved_warnings)} 条\n")
+        f.write(f"     (详细记录解除的预警类型)\n")
+        f.write(f"  4. 处理日志: 含整改操作记录\n\n")
+
+        f.write(f"{'='*60}\n")
+        f.write(f"二次对账结束\n")
+        f.write(f"{'='*60}\n")
+
+    return output_file
+
+
+def run_secondary_reconciliation(merged_records: list, ref_data: dict,
+                                  logger: ProcessLogger) -> list:
+    print("\n" + "="*60)
+    print("  药店整改回传 - 二次对账")
+    print("="*60 + "\n")
+
+    print("[1/5] 加载整改回传文件...")
+    corrections = load_correction_reports(logger)
+    print(f"  共加载整改记录: {len(corrections)} 条\n")
+
+    if not corrections:
+        print("  未找到整改回传文件，跳过二次对账")
+        return merged_records
+
+    print("[2/5] 应用整改数据并重新评估...")
+    merged_updated, resolved_warnings, correction_stats = apply_corrections(
+        merged_records, corrections, ref_data, logger
+    )
+    print(f"  库存修正: {correction_stats.get('库存修正', 0)} 条")
+    print(f"  规格修正: {correction_stats.get('规格修正', 0)} 条")
+    print(f"  效期修正: {correction_stats.get('效期修正', 0)} 条")
+    print(f"  停售登记: {correction_stats.get('停售登记', 0)} 条")
+    print(f"  预警解除: {correction_stats.get('预警解除', 0)} 条\n")
+
+    print("[3/5] 生成二次对账输出文件...")
+
+    print("  → 药店对账结果(二次对账)")
+    rec_file2 = generate_secondary_pharmacy_rating(merged_updated, ref_data, OUTPUT_DIR)
+    print(f"    ✓ {rec_file2.name}")
+
+    print("  → 患者可购清单(二次对账)")
+    pat_file2 = generate_secondary_patient_list(merged_updated, ref_data, OUTPUT_DIR)
+    print(f"    ✓ {pat_file2.name}")
+
+    print("  → 预警解除清单")
+    res_file = generate_resolved_warnings_list(resolved_warnings, OUTPUT_DIR)
+    print(f"    ✓ {res_file.name}")
+
+    print("  → 处理日志(追加整改记录)")
+    log_csv2 = logger.export_csv()
+    print(f"    ✓ {log_csv2.name}")
+
+    print("  → 二次对账摘要")
+    sum_file2 = generate_secondary_summary(
+        merged_updated, ref_data, resolved_warnings, correction_stats, OUTPUT_DIR, logger
+    )
+    print(f"    ✓ {sum_file2.name}")
+
+    print("\n[4/5] 完成二次对账！\n")
+
+    error_cnt = sum(1 for r in merged_updated if r["预警等级"] == "ERROR")
+    warn_cnt = sum(1 for r in merged_updated if r["预警等级"] == "WARN")
+    ok_cnt = sum(1 for r in merged_updated if r["预警等级"] == "INFO")
+
+    print(f"二次对账后统计:")
+    print(f"  ERROR(严重): {error_cnt} 条")
+    print(f"  WARN(警告):  {warn_cnt} 条")
+    print(f"  INFO(正常):  {ok_cnt} 条")
+    print(f"  解除预警:    {len(resolved_warnings)} 条")
+    print(f"\n所有输出文件在: {OUTPUT_DIR}\n")
+
+    return merged_updated
+
+
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -956,18 +1566,20 @@ def main():
                                        pharmacy_count, logger)
     print(f"    ✓ {sum_file.name}")
 
-    print("\n[6/6] 完成！\n")
+    print("\n[6/6] 完成首次对账！\n")
 
     error_cnt = sum(1 for r in merged if r["预警等级"] == "ERROR")
     warn_cnt = sum(1 for r in merged if r["预警等级"] == "WARN")
     ok_cnt = sum(1 for r in merged if r["预警等级"] == "INFO")
 
-    print(f"结果统计:")
+    print(f"首次对账结果统计:")
     print(f"  ERROR(严重): {error_cnt} 条")
     print(f"  WARN(警告):  {warn_cnt} 条")
     print(f"  INFO(正常):  {ok_cnt} 条")
     print(f"\n所有输出文件在: {OUTPUT_DIR}")
     print(f"日志文件在: {LOG_DIR}\n")
+
+    run_secondary_reconciliation(merged, ref_data, logger)
 
 
 if __name__ == "__main__":
