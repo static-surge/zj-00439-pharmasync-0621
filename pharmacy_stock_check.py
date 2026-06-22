@@ -210,7 +210,7 @@ def load_reference_data(logger: ProcessLogger) -> dict:
             }
     logger.log("INFO", "参考数据", f"标准药品目录加载完成，共 {len(drug_catalog)} 种药品")
 
-    logger.log("INFO", "参考数据", "加载医保双通道药品清单")
+    logger.log("INFO", "参考数据", "加载医保双通道药品清单(新版)")
     dual_channel = {}
     with open(REF_DIR / "医保双通道药品清单.csv", "r", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
@@ -224,9 +224,29 @@ def load_reference_data(logger: ProcessLogger) -> dict:
                 "统筹区": row["统筹区"].strip(),
                 "限定支付范围": row["限定支付范围"].strip(),
             }
-    logger.log("INFO", "参考数据", f"医保双通道清单加载完成，共 {len(dual_channel)} 种")
+    logger.log("INFO", "参考数据", f"医保双通道清单(新版)加载完成，共 {len(dual_channel)} 种")
 
-    return {"drug_catalog": drug_catalog, "dual_channel": dual_channel}
+    logger.log("INFO", "参考数据", "加载医保双通道药品清单(旧版)")
+    dual_channel_old = {}
+    old_list_file = REF_DIR / "医保双通道药品清单_旧版.csv"
+    if old_list_file.exists():
+        with open(old_list_file, "r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                code = row["药品编码"].strip()
+                dual_channel_old[code] = {
+                    "药品编码": code,
+                    "药品名称": row["药品名称"].strip(),
+                    "双通道标识": row["双通道标识"].strip(),
+                    "备案日期": row["备案日期"].strip(),
+                    "统筹区": row["统筹区"].strip(),
+                    "限定支付范围": row["限定支付范围"].strip(),
+                }
+        logger.log("INFO", "参考数据", f"医保双通道清单(旧版)加载完成，共 {len(dual_channel_old)} 种")
+    else:
+        logger.log("WARN", "参考数据", "未找到旧版医保双通道清单，将使用新版作为基准")
+
+    return {"drug_catalog": drug_catalog, "dual_channel": dual_channel, "dual_channel_old": dual_channel_old}
 
 
 def clean_drug_code(code: str) -> str:
@@ -1441,6 +1461,738 @@ def generate_secondary_summary(merged_records: list, ref_data: dict,
     return output_file
 
 
+def analyze_dual_channel_changes(ref_data: dict, logger: ProcessLogger) -> dict:
+    logger.log("INFO", "清单对比", "开始对比新旧医保双通道药品清单")
+
+    new_list = ref_data["dual_channel"]
+    old_list = ref_data.get("dual_channel_old", {})
+    drug_catalog = ref_data["drug_catalog"]
+
+    new_codes = set(new_list.keys())
+    old_codes = set(old_list.keys())
+
+    added_codes = new_codes - old_codes
+    removed_codes = old_codes - new_codes
+    common_codes = new_codes & old_codes
+
+    spec_changed = []
+    for code in common_codes:
+        old_info = old_list[code]
+        new_info = new_list[code]
+        old_spec = drug_catalog.get(code, {}).get("规格", "")
+        new_spec = drug_catalog.get(code, {}).get("规格", "")
+        if old_info.get("限定支付范围") != new_info.get("限定支付范围") or \
+           old_info.get("统筹区") != new_info.get("统筹区"):
+            spec_changed.append({
+                "药品编码": code,
+                "药品名称": new_info.get("药品名称", old_info.get("药品名称", "")),
+                "规格": new_spec,
+                "旧统筹区": old_info.get("统筹区", ""),
+                "新统筹区": new_info.get("统筹区", ""),
+                "旧限定范围": old_info.get("限定支付范围", ""),
+                "新限定范围": new_info.get("限定支付范围", ""),
+                "变更说明": [],
+            })
+            if old_info.get("统筹区") != new_info.get("统筹区"):
+                spec_changed[-1]["变更说明"].append(f"统筹区调整: {old_info.get('统筹区')}→{new_info.get('统筹区')}")
+            if old_info.get("限定支付范围") != new_info.get("限定支付范围"):
+                spec_changed[-1]["变更说明"].append(f"支付范围调整: {old_info.get('限定支付范围')}→{new_info.get('限定支付范围')}")
+            spec_changed[-1]["变更说明"] = "; ".join(spec_changed[-1]["变更说明"])
+
+    logger.log("INFO", "清单对比",
+               f"清单对比完成: 新增{len(added_codes)}种, 退出{len(removed_codes)}种, 信息变更{len(spec_changed)}种")
+
+    return {
+        "added": [new_list[c] for c in sorted(added_codes)],
+        "removed": [old_list[c] for c in sorted(removed_codes)],
+        "spec_changed": spec_changed,
+        "added_codes": added_codes,
+        "removed_codes": removed_codes,
+    }
+
+
+def generate_new_missing_report(changes: dict, merged_records: list,
+                                ref_data: dict, output_dir: Path,
+                                logger: ProcessLogger) -> Path:
+    logger.log("INFO", "新增缺报分析", "开始分析新清单新增药品的药店上报情况")
+
+    drug_catalog = ref_data["drug_catalog"]
+    added_drugs = changes["added"]
+
+    pharmacy_records = defaultdict(list)
+    for rec in merged_records:
+        pid = rec["药店编码"] or rec["药店名称"]
+        pharmacy_records[pid].append(rec)
+
+    all_pharmacies = sorted(set(
+        r["药店编码"] or r["药店名称"]
+        for r in merged_records
+        if r["药店编码"] or r["药店名称"]
+    ))
+
+    new_missing_details = []
+    for drug in added_drugs:
+        code = drug["药品编码"]
+        drug_info = drug_catalog.get(code, {})
+        for pid in all_pharmacies:
+            precs = pharmacy_records.get(pid, [])
+            match_rec = next((r for r in precs if r["药品编码"] == code), None)
+            pharmacy_name = next(
+                (r["药店名称"] for r in precs if r["药店名称"]),
+                pid
+            )
+
+            if not match_rec:
+                new_missing_details.append({
+                    "药店编码": pid,
+                    "药店名称": pharmacy_name,
+                    "药品编码": code,
+                    "药品名称": drug.get("药品名称", drug_info.get("药品名称", "")),
+                    "规格": drug_info.get("规格", ""),
+                    "备案日期": drug.get("备案日期", ""),
+                    "统筹区": drug.get("统筹区", ""),
+                    "限定支付范围": drug.get("限定支付范围", ""),
+                    "上报状态": "未上报",
+                    "库存数量": 0,
+                    "效期等级": "-",
+                    "风险等级": "高",
+                    "建议措施": "立即采购并补报库存",
+                })
+            else:
+                stock_qty = match_rec.get("库存数量", 0)
+                expiry_level = match_rec.get("效期等级", "未知")
+                spec_ok = match_rec.get("规格匹配", "否")
+
+                if stock_qty == 0:
+                    risk = "中"
+                    advice = "已登记但库存为零，请尽快补货"
+                elif expiry_level in ("已过期", "严重"):
+                    risk = "中"
+                    advice = f"效期异常({expiry_level})，请检查并补充新批号"
+                elif spec_ok == "否":
+                    risk = "中"
+                    advice = f"规格不匹配({match_rec.get('规格匹配说明', '')})，请核实"
+                else:
+                    risk = "低"
+                    advice = "已正常上报"
+
+                new_missing_details.append({
+                    "药店编码": pid,
+                    "药店名称": pharmacy_name,
+                    "药品编码": code,
+                    "药品名称": drug.get("药品名称", drug_info.get("药品名称", "")),
+                    "规格": drug_info.get("规格", "") or match_rec.get("上报规格", ""),
+                    "备案日期": drug.get("备案日期", ""),
+                    "统筹区": drug.get("统筹区", ""),
+                    "限定支付范围": drug.get("限定支付范围", ""),
+                    "上报状态": "已上报",
+                    "库存数量": stock_qty,
+                    "效期等级": expiry_level,
+                    "风险等级": risk,
+                    "建议措施": advice,
+                })
+
+    new_missing_details.sort(key=lambda x: (x["风险等级"], x["药店编码"], x["药品编码"]))
+
+    output_file = output_dir / f"新增缺报清单_{TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "风险等级", "药店编码", "药店名称", "药品编码", "药品名称",
+            "规格", "备案日期", "统筹区", "限定支付范围",
+            "上报状态", "库存数量", "效期等级", "建议措施"
+        ])
+        for row in new_missing_details:
+            writer.writerow([
+                row["风险等级"], row["药店编码"], row["药店名称"],
+                row["药品编码"], row["药品名称"], row["规格"],
+                row["备案日期"], row["统筹区"], row["限定支付范围"],
+                row["上报状态"], row["库存数量"], row["效期等级"],
+                row["建议措施"],
+            ])
+
+    logger.log("INFO", "新增缺报分析",
+               f"新增缺报分析完成，共 {len(new_missing_details)} 条记录")
+    return output_file
+
+
+def generate_removed_still_selling_report(changes: dict, merged_records: list,
+                                          ref_data: dict, output_dir: Path,
+                                          logger: ProcessLogger) -> Path:
+    logger.log("INFO", "退出仍售分析", "开始分析已退出清单但药店仍在售的药品")
+
+    drug_catalog = ref_data["drug_catalog"]
+    removed_codes = changes["removed_codes"]
+    removed_drugs = {d["药品编码"]: d for d in changes["removed"]}
+
+    still_selling = []
+    for rec in merged_records:
+        code = rec["药品编码"]
+        if code not in removed_codes:
+            continue
+
+        stock_qty = rec.get("库存数量", 0)
+        if stock_qty <= 0 or rec.get("库存状态") != "正常":
+            continue
+
+        if "停售" in (rec.get("预警类型", "") or ""):
+            continue
+
+        drug_info = drug_catalog.get(code, {})
+        old_info = removed_drugs.get(code, {})
+
+        expiry_level = rec.get("效期等级", "未知")
+        if expiry_level in ("已过期", "严重"):
+            urgency = "立即"
+            action = "立即下架，做报废处理"
+        elif expiry_level == "警告":
+            urgency = "尽快"
+            action = "停止销售，启动退货或内部消耗流程"
+        else:
+            urgency = "尽快"
+            action = "从医保双通道下架，转为普通药品销售或办理退货"
+
+        still_selling.append({
+            "紧急度": urgency,
+            "药店编码": rec["药店编码"],
+            "药店名称": rec["药店名称"],
+            "药品编码": code,
+            "药品名称": rec.get("标准药品名称") or rec.get("药品名称", ""),
+            "规格": rec.get("标准规格") or rec.get("上报规格", ""),
+            "库存数量": stock_qty,
+            "效期至": rec.get("效期日期", ""),
+            "效期剩余天数": rec.get("效期剩余天数", ""),
+            "效期等级": expiry_level,
+            "原备案日期": old_info.get("备案日期", ""),
+            "原统筹区": old_info.get("统筹区", ""),
+            "原限定支付范围": old_info.get("限定支付范围", ""),
+            "建议处理": action,
+        })
+
+    priority_order = {"立即": 0, "尽快": 1}
+    still_selling.sort(key=lambda x: (
+        priority_order.get(x["紧急度"], 9),
+        x["药店编码"],
+        x["药品编码"],
+    ))
+
+    output_file = output_dir / f"退出仍售清单_{TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "紧急度", "药店编码", "药店名称", "药品编码", "药品名称",
+            "规格", "库存数量", "效期至", "剩余天数", "效期等级",
+            "原备案日期", "原统筹区", "原限定支付范围", "建议处理"
+        ])
+        for row in still_selling:
+            writer.writerow([
+                row["紧急度"], row["药店编码"], row["药店名称"],
+                row["药品编码"], row["药品名称"], row["规格"],
+                row["库存数量"], row["效期至"], row["效期剩余天数"],
+                row["效期等级"], row["原备案日期"], row["原统筹区"],
+                row["原限定支付范围"], row["建议处理"],
+            ])
+
+    logger.log("INFO", "退出仍售分析",
+               f"退出仍售分析完成，发现 {len(still_selling)} 种需下架药品")
+    return output_file
+
+
+def generate_spec_review_report(changes: dict, merged_records: list,
+                                ref_data: dict, output_dir: Path,
+                                logger: ProcessLogger) -> Path:
+    logger.log("INFO", "规格复核分析", "开始分析规格/支付信息需复核的药品")
+
+    drug_catalog = ref_data["drug_catalog"]
+    spec_changed = changes["spec_changed"]
+    added_codes = changes["added_codes"]
+
+    all_to_review = []
+    for drug in spec_changed:
+        all_to_review.append({
+            "变更类型": "清单信息变更",
+            "药品编码": drug["药品编码"],
+            "药品名称": drug["药品名称"],
+            "规格": drug["规格"],
+            "变更说明": drug["变更说明"],
+        })
+
+    for drug in changes["added"]:
+        code = drug["药品编码"]
+        info = drug_catalog.get(code, {})
+        all_to_review.append({
+            "变更类型": "新增品种",
+            "药品编码": code,
+            "药品名称": drug.get("药品名称", info.get("药品名称", "")),
+            "规格": info.get("规格", ""),
+            "变更说明": f"新纳入双通道: {drug.get('统筹区', '')} / {drug.get('限定支付范围', '')}",
+        })
+
+    spec_review_details = []
+    for item in all_to_review:
+        code = item["药品编码"]
+        matched_records = [r for r in merged_records if r["药品编码"] == code]
+
+        if not matched_records:
+            spec_review_details.append({
+                "变更类型": item["变更类型"],
+                "药店编码": "-",
+                "药店名称": "无上报",
+                "药品编码": code,
+                "药品名称": item["药品名称"],
+                "清单规格": item["规格"],
+                "上报规格": "-",
+                "规格匹配": "-",
+                "库存数量": 0,
+                "变更说明": item["变更说明"],
+                "复核结论": "药店未上报，需确认是否经营此品种",
+            })
+        else:
+            for rec in matched_records:
+                spec_match = rec.get("规格匹配", "否")
+                spec_msg = rec.get("规格匹配说明", "")
+                stock_qty = rec.get("库存数量", 0)
+
+                if spec_match == "否":
+                    conclusion = f"规格不匹配需复核: {spec_msg}"
+                elif stock_qty == 0:
+                    conclusion = "规格一致但库存为零"
+                else:
+                    conclusion = "规格已核对一致，可正常销售"
+
+                spec_review_details.append({
+                    "变更类型": item["变更类型"],
+                    "药店编码": rec["药店编码"],
+                    "药店名称": rec["药店名称"],
+                    "药品编码": code,
+                    "药品名称": item["药品名称"],
+                    "清单规格": item["规格"],
+                    "上报规格": rec.get("上报规格", ""),
+                    "规格匹配": spec_match,
+                    "库存数量": stock_qty,
+                    "变更说明": item["变更说明"],
+                    "复核结论": conclusion,
+                })
+
+    review_priority = {"清单信息变更": 0, "新增品种": 1}
+    spec_review_details.sort(key=lambda x: (
+        review_priority.get(x["变更类型"], 9),
+        x["药店编码"],
+        x["药品编码"],
+    ))
+
+    output_file = output_dir / f"规格需复核清单_{TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "变更类型", "药店编码", "药店名称", "药品编码", "药品名称",
+            "清单规格", "上报规格", "规格匹配", "库存数量",
+            "变更说明", "复核结论"
+        ])
+        for row in spec_review_details:
+            writer.writerow([
+                row["变更类型"], row["药店编码"], row["药店名称"],
+                row["药品编码"], row["药品名称"], row["清单规格"],
+                row["上报规格"], row["规格匹配"], row["库存数量"],
+                row["变更说明"], row["复核结论"],
+            ])
+
+    logger.log("INFO", "规格复核分析",
+               f"规格复核分析完成，共 {len(spec_review_details)} 条待复核记录")
+    return output_file
+
+
+def generate_patient_list_changes(changes: dict, merged_records: list,
+                                  ref_data: dict, output_dir: Path,
+                                  logger: ProcessLogger) -> Path:
+    logger.log("INFO", "患者可购清单变化", "开始分析清单变更对患者可购药品的影响")
+
+    drug_catalog = ref_data["drug_catalog"]
+    added_codes = changes["added_codes"]
+    removed_codes = changes["removed_codes"]
+
+    old_patient_file = output_dir / f"患者可购清单_{TODAY.strftime('%Y%m%d')}.csv"
+
+    old_patient_set = set()
+    if old_patient_file.exists():
+        with open(old_patient_file, "r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                key = (row["药店编码"], row["药品编码"])
+                old_patient_set.add(key)
+
+    grade_a_records = [r for r in merged_records if r.get("质量等级") == "A"]
+    current_patient_set = set((r["药店编码"], r["药品编码"]) for r in grade_a_records)
+
+    newly_eligible = []
+    no_longer_eligible = []
+    dual_channel_impact = []
+
+    for rec in grade_a_records:
+        key = (rec["药店编码"], rec["药品编码"])
+        code = rec["药品编码"]
+        drug_info = drug_catalog.get(code, {})
+
+        if code in added_codes and key in current_patient_set:
+            dual_channel_impact.append({
+                "变化类型": "新增纳入",
+                "药店编码": rec["药店编码"],
+                "药店名称": rec["药店名称"],
+                "药品编码": code,
+                "药品名称": rec.get("标准药品名称") or rec.get("药品名称", ""),
+                "规格": rec.get("标准规格") or rec.get("上报规格", ""),
+                "可售数量": rec.get("库存数量", 0),
+                "效期至": rec.get("效期日期", ""),
+                "剩余天数": rec.get("效期剩余天数", ""),
+                "剂型": drug_info.get("剂型", ""),
+                "生产厂家": drug_info.get("生产厂家", ""),
+                "参考单价": drug_info.get("参考单价", ""),
+                "统筹区": ref_data["dual_channel"].get(code, {}).get("统筹区", ""),
+                "限定支付范围": ref_data["dual_channel"].get(code, {}).get("限定支付范围", ""),
+                "影响说明": "新纳入医保双通道，患者可凭处方报销购买",
+            })
+
+        if key not in old_patient_set and key in current_patient_set:
+            newly_eligible.append({
+                "变化类型": "新增可购",
+                "药店编码": rec["药店编码"],
+                "药店名称": rec["药店名称"],
+                "药品编码": code,
+                "药品名称": rec.get("标准药品名称") or rec.get("药品名称", ""),
+                "规格": rec.get("标准规格") or rec.get("上报规格", ""),
+                "可售数量": rec.get("库存数量", 0),
+                "效期至": rec.get("效期日期", ""),
+                "剩余天数": rec.get("效期剩余天数", ""),
+                "剂型": drug_info.get("剂型", ""),
+                "生产厂家": drug_info.get("生产厂家", ""),
+                "参考单价": drug_info.get("参考单价", ""),
+                "是否双通道": "是" if code in ref_data["dual_channel"] else "否",
+                "影响说明": "整改后质量达标，现已可供患者购买",
+            })
+
+    for key in old_patient_set - current_patient_set:
+        pid, code = key
+        orig_rec = next(
+            (r for r in merged_records if r["药店编码"] == pid and r["药品编码"] == code),
+            None
+        )
+        drug_info = drug_catalog.get(code, {})
+
+        if orig_rec:
+            reasons = []
+            warn_types = orig_rec.get("预警类型", "").split("|") if orig_rec.get("预警类型") else []
+            if orig_rec.get("库存数量", 0) == 0:
+                reasons.append("库存售罄")
+            if orig_rec.get("规格匹配") == "否":
+                reasons.append("规格不匹配")
+            if orig_rec.get("效期等级") in ("已过期", "严重", "警告"):
+                reasons.append(f"效期{orig_rec.get('效期等级')}")
+            if "编码无效" in warn_types:
+                reasons.append("编码无效")
+            if orig_rec.get("质量等级") != "A":
+                reasons.append(f"质量等级{orig_rec.get('质量等级')}")
+
+            is_removed = code in removed_codes
+            change_type = "退出双通道" if is_removed else "暂不可购"
+
+            no_longer_eligible.append({
+                "变化类型": change_type,
+                "药店编码": pid,
+                "药店名称": orig_rec.get("药店名称", ""),
+                "药品编码": code,
+                "药品名称": orig_rec.get("标准药品名称") or orig_rec.get("药品名称", ""),
+                "规格": orig_rec.get("标准规格") or orig_rec.get("上报规格", ""),
+                "可售数量": orig_rec.get("库存数量", 0),
+                "效期至": orig_rec.get("效期日期", ""),
+                "剩余天数": orig_rec.get("效期剩余天数", ""),
+                "剂型": drug_info.get("剂型", ""),
+                "生产厂家": drug_info.get("生产厂家", ""),
+                "参考单价": drug_info.get("参考单价", ""),
+                "是否双通道": "否" if is_removed else ("是" if code in ref_data["dual_channel"] else "否"),
+                "影响说明": "、".join(reasons) if reasons else "质量下降暂不可购",
+            })
+
+    all_changes = dual_channel_impact + newly_eligible + no_longer_eligible
+    type_order = {"新增纳入": 0, "新增可购": 1, "退出双通道": 2, "暂不可购": 3}
+    all_changes.sort(key=lambda x: (
+        type_order.get(x["变化类型"], 9),
+        x["药店编码"],
+        x["药品编码"],
+    ))
+
+    output_file = output_dir / f"患者可购清单变化_{TODAY.strftime('%Y%m%d')}.csv"
+    with open(output_file, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "变化类型", "药店编码", "药店名称", "药品编码", "药品名称",
+            "规格", "可售数量", "效期至", "剩余天数", "剂型",
+            "生产厂家", "参考单价(元)", "是否医保双通道", "影响说明"
+        ])
+        for row in all_changes:
+            writer.writerow([
+                row["变化类型"], row["药店编码"], row["药店名称"],
+                row["药品编码"], row["药品名称"], row["规格"],
+                row["可售数量"], row["效期至"], row["剩余天数"],
+                row["剂型"], row["生产厂家"], row["参考单价"],
+                row.get("是否双通道", row.get("统筹区", "") and "是" or "否"),
+                row["影响说明"],
+            ])
+
+    stats = defaultdict(int)
+    for row in all_changes:
+        stats[row["变化类型"]] += 1
+
+    logger.log("INFO", "患者可购清单变化",
+               f"患者可购清单变化分析完成: {dict(stats)}")
+    return output_file
+
+
+def generate_list_change_summary(changes: dict, merged_records: list,
+                                 ref_data: dict, output_dir: Path,
+                                 logger: ProcessLogger) -> Path:
+    logger.log("INFO", "清单变更汇总", "生成清单变更影响汇总报告")
+
+    output_file = output_dir / f"清单变更影响分析_{TODAY.strftime('%Y%m%d')}.txt"
+
+    added_count = len(changes["added"])
+    removed_count = len(changes["removed"])
+    spec_changed_count = len(changes["spec_changed"])
+
+    new_missing_file = output_dir / f"新增缺报清单_{TODAY.strftime('%Y%m%d')}.csv"
+    still_selling_file = output_dir / f"退出仍售清单_{TODAY.strftime('%Y%m%d')}.csv"
+    spec_review_file = output_dir / f"规格需复核清单_{TODAY.strftime('%Y%m%d')}.csv"
+    patient_change_file = output_dir / f"患者可购清单变化_{TODAY.strftime('%Y%m%d')}.csv"
+
+    new_missing_high = 0
+    new_missing_med = 0
+    new_missing_low = 0
+    if new_missing_file.exists():
+        with open(new_missing_file, "r", encoding="utf-8-sig") as rf:
+            reader = csv.DictReader(rf)
+            for row in reader:
+                if row["风险等级"] == "高":
+                    new_missing_high += 1
+                elif row["风险等级"] == "中":
+                    new_missing_med += 1
+                else:
+                    new_missing_low += 1
+
+    still_selling_urgent = 0
+    still_selling_soon = 0
+    if still_selling_file.exists():
+        with open(still_selling_file, "r", encoding="utf-8-sig") as rf:
+            reader = csv.DictReader(rf)
+            for row in reader:
+                if row["紧急度"] == "立即":
+                    still_selling_urgent += 1
+                else:
+                    still_selling_soon += 1
+
+    total_still_selling = still_selling_urgent + still_selling_soon
+
+    patient_stats = defaultdict(int)
+    if patient_change_file.exists():
+        with open(patient_change_file, "r", encoding="utf-8-sig") as rf:
+            reader = csv.DictReader(rf)
+            for row in reader:
+                patient_stats[row["变化类型"]] += 1
+
+    review_count = 0
+    if spec_review_file.exists():
+        with open(spec_review_file, "r", encoding="utf-8-sig") as rf:
+            review_count = sum(1 for _ in csv.DictReader(rf))
+
+    pharmacy_impact = defaultdict(lambda: {
+        "缺报高风险": 0, "缺报中风险": 0,
+        "需下架立即": 0, "需下架尽快": 0,
+        "需复核": 0,
+    })
+
+    if new_missing_file.exists():
+        with open(new_missing_file, "r", encoding="utf-8-sig") as rf:
+            reader = csv.DictReader(rf)
+            for row in reader:
+                pid = row["药店编码"]
+                if row["风险等级"] == "高":
+                    pharmacy_impact[pid]["缺报高风险"] += 1
+                elif row["风险等级"] == "中":
+                    pharmacy_impact[pid]["缺报中风险"] += 1
+                pharmacy_impact[pid]["药店名称"] = row["药店名称"]
+
+    if still_selling_file.exists():
+        with open(still_selling_file, "r", encoding="utf-8-sig") as rf:
+            reader = csv.DictReader(rf)
+            for row in reader:
+                pid = row["药店编码"]
+                if row["紧急度"] == "立即":
+                    pharmacy_impact[pid]["需下架立即"] += 1
+                else:
+                    pharmacy_impact[pid]["需下架尽快"] += 1
+                pharmacy_impact[pid]["药店名称"] = row["药店名称"]
+
+    if spec_review_file.exists():
+        with open(spec_review_file, "r", encoding="utf-8-sig") as rf:
+            reader = csv.DictReader(rf)
+            for row in reader:
+                if row["药店编码"] != "-":
+                    pid = row["药店编码"]
+                    pharmacy_impact[pid]["需复核"] += 1
+                    pharmacy_impact[pid]["药店名称"] = row["药店名称"]
+
+    total_stock = sum(
+        r.get("库存数量", 0)
+        for r in merged_records
+        if r["药品编码"] in changes["removed_codes"]
+        and r.get("库存数量", 0) > 0
+    ) if total_still_selling > 0 else 0
+
+    pharmacy_count = len(set(r["药店编码"] for r in merged_records if r["药店编码"]))
+    total_patient_changes = sum(patient_stats.values())
+
+    with open(output_file, "w", encoding="utf-8") as out:
+        out.write(f"{'='*70}\n")
+        out.write(f"  医保双通道清单变更影响分析报告\n")
+        out.write(f"{'='*70}\n\n")
+        out.write(f"生成日期: {TODAY.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        out.write(f"涉及药店: {pharmacy_count} 家\n\n")
+
+        out.write(f"【一、清单变更概况】\n")
+        out.write(f"  新版清单药品数: {len(ref_data['dual_channel'])} 种\n")
+        out.write(f"  旧版清单药品数: {len(ref_data.get('dual_channel_old', {}))} 种\n")
+        out.write(f"  {'─'*40}\n")
+        out.write(f"  新增纳入: {added_count} 种\n")
+        out.write(f"  调出退出: {removed_count} 种\n")
+        out.write(f"  信息变更: {spec_changed_count} 种\n\n")
+
+        if added_count > 0:
+            out.write(f"  ▶ 新增纳入品种明细:\n")
+            for d in changes["added"]:
+                info = ref_data["drug_catalog"].get(d["药品编码"], {})
+                out.write(f"    - {d['药品编码']} {d['药品名称']} {info.get('规格', '')}\n")
+                out.write(f"      统筹区: {d.get('统筹区', '')} | 限定: {d.get('限定支付范围', '')}\n")
+            out.write("\n")
+
+        if removed_count > 0:
+            out.write(f"  ▶ 调出退出品种明细:\n")
+            for d in changes["removed"]:
+                info = ref_data["drug_catalog"].get(d["药品编码"], {})
+                out.write(f"    - {d['药品编码']} {d['药品名称']} {info.get('规格', '')}\n")
+            out.write("\n")
+
+        out.write(f"【二、新增缺报分析】\n")
+        out.write(f"  高风险(未上报): {new_missing_high} 条\n")
+        out.write(f"  中风险(需关注): {new_missing_med} 条\n")
+        out.write(f"  低风险(已上报): {new_missing_low} 条\n")
+        out.write(f"  合计: {new_missing_high + new_missing_med + new_missing_low} 条\n\n")
+
+        out.write(f"【三、退出仍售分析】\n")
+        out.write(f"  需立即下架: {still_selling_urgent} 种\n")
+        out.write(f"  需尽快处理: {still_selling_soon} 种\n")
+        out.write(f"  合计待下架: {total_still_selling} 种\n")
+        if total_still_selling > 0:
+            out.write(f"  涉及库存总量: {total_stock} 单位\n\n")
+        else:
+            out.write("\n")
+
+        out.write(f"【四、规格/信息复核】\n")
+        out.write(f"  待复核记录: {review_count} 条\n")
+        out.write(f"  其中清单信息变更: {spec_changed_count} 条\n")
+        out.write(f"  新增品种需核对: {added_count} 条\n\n")
+
+        out.write(f"【五、患者可购清单变化】\n")
+        if patient_stats:
+            for ctype in ["新增纳入", "新增可购", "退出双通道", "暂不可购"]:
+                cnt = patient_stats.get(ctype, 0)
+                if cnt > 0:
+                    out.write(f"  {ctype}: {cnt} 条\n")
+        out.write(f"  合计变化: {total_patient_changes} 条\n\n")
+
+        out.write(f"【六、药店维度影响摘要】\n")
+        out.write(f"  {'药店':<14} {'缺报(高/中)':<12} {'待下架(立即/尽快)':<16} {'待复核':<8}\n")
+        out.write(f"  {'─'*50}\n")
+        for pid in sorted(pharmacy_impact.keys()):
+            imp = pharmacy_impact[pid]
+            pname = imp.get("药店名称", "")[:8]
+            out.write(f"  {pid:<6} {pname:<8} {imp['缺报高风险']:>3}/{imp['缺报中风险']:<3} {imp['需下架立即']:>6}/{imp['需下架尽快']:<5} {imp['需复核']:>6}\n")
+        out.write("\n")
+
+        out.write(f"【七、输出文件清单】\n")
+        out.write(f"  1. 新增缺报清单_{TODAY.strftime('%Y%m%d')}.csv\n")
+        out.write(f"     - 新纳入双通道品种的药店上报覆盖情况\n")
+        out.write(f"     - 按风险等级(高/中/低)排序，优先处理未上报品种\n\n")
+        out.write(f"  2. 退出仍售清单_{TODAY.strftime('%Y%m%d')}.csv\n")
+        out.write(f"     - 已调出清单但药店仍有库存销售的药品\n")
+        out.write(f"     - 含紧急度分级和处理建议\n\n")
+        out.write(f"  3. 规格需复核清单_{TODAY.strftime('%Y%m%d')}.csv\n")
+        out.write(f"     - 清单信息变更和新增品种的规格核对\n")
+        out.write(f"     - 含各药店上报规格与清单规格对比\n\n")
+        out.write(f"  4. 患者可购清单变化_{TODAY.strftime('%Y%m%d')}.csv\n")
+        out.write(f"     - 患者购药范围变化明细\n")
+        out.write(f"     - 含新增纳入、新增可购、退出双通道、暂不可购\n\n")
+
+        out.write(f"{'='*70}\n")
+        out.write(f"报告结束\n")
+        out.write(f"{'='*70}\n")
+
+    logger.log("INFO", "清单变更汇总",
+               f"清单变更影响分析报告已生成: {output_file.name}")
+    return output_file
+
+
+def run_list_change_analysis(merged_records: list, ref_data: dict,
+                              logger: ProcessLogger) -> dict:
+    print("\n" + "="*60)
+    print("  医保双通道清单变更影响分析")
+    print("="*60 + "\n")
+
+    old_list = ref_data.get("dual_channel_old", {})
+    if not old_list:
+        print("  ⚠ 未找到旧版医保双通道清单，跳过变更影响分析")
+        print("  如需启用，请在 data/reference/ 下放置 医保双通道药品清单_旧版.csv\n")
+        return {}
+
+    print("[1/6] 对比新旧医保双通道清单...")
+    changes = analyze_dual_channel_changes(ref_data, logger)
+    print(f"  新增纳入: {len(changes['added'])} 种")
+    print(f"  调出退出: {len(changes['removed'])} 种")
+    print(f"  信息变更: {len(changes['spec_changed'])} 种\n")
+
+    print("[2/6] 生成新增缺报清单...")
+    new_missing_file = generate_new_missing_report(
+        changes, merged_records, ref_data, OUTPUT_DIR, logger
+    )
+    print(f"  ✓ {new_missing_file.name}")
+
+    print("[3/6] 生成退出仍售清单...")
+    still_selling_file = generate_removed_still_selling_report(
+        changes, merged_records, ref_data, OUTPUT_DIR, logger
+    )
+    print(f"  ✓ {still_selling_file.name}")
+
+    print("[4/6] 生成规格需复核清单...")
+    spec_review_file = generate_spec_review_report(
+        changes, merged_records, ref_data, OUTPUT_DIR, logger
+    )
+    print(f"  ✓ {spec_review_file.name}")
+
+    print("[5/6] 生成患者可购清单变化...")
+    patient_change_file = generate_patient_list_changes(
+        changes, merged_records, ref_data, OUTPUT_DIR, logger
+    )
+    print(f"  ✓ {patient_change_file.name}")
+
+    print("[6/6] 生成清单变更影响分析报告...")
+    summary_file = generate_list_change_summary(
+        changes, merged_records, ref_data, OUTPUT_DIR, logger
+    )
+    print(f"  ✓ {summary_file.name}")
+
+    print("\n✅ 清单变更影响分析完成！")
+    print(f"\n所有输出文件在: {OUTPUT_DIR}\n")
+
+    return changes
+
+
 def run_secondary_reconciliation(merged_records: list, ref_data: dict,
                                   logger: ProcessLogger) -> list:
     print("\n" + "="*60)
@@ -1578,6 +2330,8 @@ def main():
     print(f"  INFO(正常):  {ok_cnt} 条")
     print(f"\n所有输出文件在: {OUTPUT_DIR}")
     print(f"日志文件在: {LOG_DIR}\n")
+
+    run_list_change_analysis(merged, ref_data, logger)
 
     run_secondary_reconciliation(merged, ref_data, logger)
 
