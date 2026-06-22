@@ -128,8 +128,10 @@ class ProcessLogger:
             "预警类型": warning_type,
         })
 
-    def export_csv(self):
-        csv_file = self.log_dir.parent / "output" / f"处理日志_{TODAY.strftime('%Y%m%d')}.csv"
+    def export_csv(self, output_dir=None):
+        if output_dir is None:
+            output_dir = OUTPUT_DIR
+        csv_file = output_dir / f"处理日志_{TODAY.strftime('%Y%m%d')}.csv"
         with open(csv_file, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["时间", "级别", "类别", "消息", "详情"])
@@ -470,7 +472,7 @@ def normalize_records(raw_records: list, ref_data: dict, logger: ProcessLogger) 
         warnings = []
 
         if not code_exist:
-            warnings.append(("ERROR", "编码无效", f"药品编码{code}未在标准目录中"))
+            warnings.append(("ERROR", "编码无效", f"药品编码{drug_code}未在标准目录中"))
 
         if qty_status != "正常":
             warnings.append(("ERROR", "库存异常", f"库存{qty_status}: {stock_raw}"))
